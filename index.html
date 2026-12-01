@@ -4,8 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>道クサ</title>
-  <!-- ファビコン設定 -->
-  <link rel="icon" href="favicon.png" type="image/png" />
+  <link rel="icon" href="https://tmujuurcxptdqgcprpqu.supabase.co/storage/v1/object/public/stamps/favicon.png" type="image/png" />
+  <link rel="apple-touch-icon" href="https://tmujuurcxptdqgcprpqu.supabase.co/storage/v1/object/public/stamps/favicon.png" />
   
   <!-- Tailwind CSS (CDN) -->
   <script src="https://cdn.tailwindcss.com"></script>
@@ -60,7 +60,44 @@
 
     const SUPABASE_URL = 'https://tmujuurcxptdqgcprpqu.supabase.co';
     const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InRtdWp1dXJjeHB0ZHFnY3BycHF1Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTIxOTU1MTMsImV4cCI6MjEwNzc3MTUxM30.TJJsag5UetFYOzqQ02wMM73Lg0M6ut_aszxvi9hZEdA';
-    const supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+    // ===== GAS(HtmlService)向け設定 =====
+    // スタンプ画像などの置き場所（Supabase Storage の公開バケット推奨）。末尾はスラッシュ。
+    // 例: https://xxxx.supabase.co/storage/v1/object/public/stamps/
+    const ASSET_BASE_URL = SUPABASE_URL + '/storage/v1/object/public/stamps/';
+
+    // GASのiframe内では localStorage が使えない場合があるため、失敗時はメモリにフォールバック
+    const safeStorage = (() => {
+      const mem = {};
+      let ok = false;
+      try {
+        const k = '__michikusa_test__';
+        window.localStorage.setItem(k, '1');
+        window.localStorage.removeItem(k);
+        ok = true;
+      } catch (e) { ok = false; }
+      return {
+        getItem: (k) => { try { return ok ? window.localStorage.getItem(k) : (k in mem ? mem[k] : null); } catch (e) { return k in mem ? mem[k] : null; } },
+        setItem: (k, v) => { try { if (ok) window.localStorage.setItem(k, v); else mem[k] = v; } catch (e) { mem[k] = v; } },
+        removeItem: (k) => { try { if (ok) window.localStorage.removeItem(k); else delete mem[k]; } catch (e) { delete mem[k]; } }
+      };
+    })();
+
+    const supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      auth: {
+        storage: safeStorage,
+        persistSession: true,
+        autoRefreshToken: true,
+        detectSessionInUrl: false   // GASのURLを認証リダイレクトとして解釈させない
+      }
+    });
+
+    // スタンプURLの解決: 絶対URLはそのまま、ファイル名だけ（旧データ）は ASSET_BASE_URL を付与
+    function resolveStampUrl(raw) {
+      if (!raw) return '';
+      if (/^(https?:)?\/\//.test(raw) || raw.startsWith('data:')) return raw;
+      return ASSET_BASE_URL + raw.replace(/^\.?\//, '');
+    }
 
     const DEFAULT_ROOMS = [
       { id: 'room-study', name: '勉強部屋', description: '自分のペースで静かに集中しよう' },
@@ -79,6 +116,7 @@
       { id: 'hitoiki', name: 'ほっとひと息', url: 'stamp10.png' },
       { id: 'iine', name: 'いいね！', url: 'stamp13.png' },
       { id: 'nemui', name: 'ねむい…', url: 'stamp14.png' },
+      { id: 'tsukareta', name: 'つかれた…', url: 'stamp15.png' },
       { id: 'matane', name: 'またね', url: 'stamp16.png' }
     ];
 
@@ -102,7 +140,6 @@
     function App() {
       const [currentTab, setCurrentTab] = useState('home');
       const [selectedRoom, setSelectedRoom] = useState(null);
-      const selectedRoomRef = useRef(null);
       const [currentUser, setCurrentUser] = useState(null);
       const [userProfile, setUserProfile] = useState(null);
       const [rooms, setRooms] = useState(DEFAULT_ROOMS);
@@ -110,9 +147,9 @@
       const [reactions, setReactions] = useState({});
       const [inputText, setInputText] = useState('');
       // 管理者用表示設定（このブラウザに保存）
-      const [adminAvatar, setAdminAvatar] = useState(() => localStorage.getItem('michikusa_admin_avatar') || '');
+      const [adminAvatar, setAdminAvatar] = useState(() => safeStorage.getItem('michikusa_admin_avatar') || '');
       const [announcements, setAnnouncements] = useState(() => {
-        try { return JSON.parse(localStorage.getItem('michikusa_announcements') || '{}'); }
+        try { return JSON.parse(safeStorage.getItem('michikusa_announcements') || '{}'); }
         catch { return {}; }
       });
       const [showAnnouncementModal, setShowAnnouncementModal] = useState(false);
@@ -144,10 +181,19 @@
       const [notification, setNotification] = useState(null);
       const longPressTimer = useRef(null);
       const messagesEndRef = useRef(null);
+      const profileCacheRef = useRef({});
+      const channelRef = useRef(null);
+      const lastSeenRef = useRef(null);
+      const lastActivityRef = useRef(Date.now());
+      const selectedRoomRef = useRef(null);   // 今開いている部屋（古い取得結果で画面を上書きしないため）
+      useEffect(() => {
+        const t = setTimeout(() => messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' }), 60);
+        return () => clearTimeout(t);
+      }, [messages.length, currentTab]);
       const isAdmin = !!(userProfile && (userProfile.is_admin === true || userProfile.role === 'admin' || userProfile.role === 'administrator'));
 
-      useEffect(() => { localStorage.setItem('michikusa_admin_avatar', adminAvatar); }, [adminAvatar]);
-      useEffect(() => { localStorage.setItem('michikusa_announcements', JSON.stringify(announcements)); }, [announcements]);
+      useEffect(() => { safeStorage.setItem('michikusa_admin_avatar', adminAvatar); }, [adminAvatar]);
+      useEffect(() => { safeStorage.setItem('michikusa_announcements', JSON.stringify(announcements)); }, [announcements]);
 
       useEffect(() => {
         initAuth();
@@ -245,11 +291,49 @@
         fetchMessages();
         fetchReactions();
         fetchBlockedUsers();
+        lastSeenRef.current = null;
+        lastActivityRef.current = Date.now();
+        let pollStopped = false, pollRunning = false, pollTick = 0, pollHandle = null;
+        const pollLoop = async () => {
+          if (pollStopped || pollRunning) return;
+          pollRunning = true;
+          const startedAt = Date.now();
+          try {
+            if (!document.hidden) {
+              pollTick++;
+              const jobs = [];
+              // 削除や名前変更の反映用に、ときどき全体を取り直す（結果は待たず、新着確認を止めない）
+              if (pollTick % 12 === 0) fetchMessages().catch(() => {});
+              else jobs.push(pollNewMessages());
+              // メッセージとリアクションは同時に出す → GAS への1回の呼び出しにまとまる
+              if (pollTick % 2 === 0) jobs.push(fetchReactions());
+              await Promise.all(jobs);
+            }
+          } catch (e) { console.warn('[道クサ] poll error', e); }
+          pollRunning = false;
+          if (pollStopped) return;
+          // 画面を見ている間は1秒おき。2分以上まったく操作がないときだけゆっくりにする
+          const idle = Date.now() - lastActivityRef.current > 120000;
+          const base = document.hidden ? 4000 : (idle ? 3000 : 1500);
+          const target = base;
+          pollHandle = setTimeout(pollLoop, Math.max(150, target - (Date.now() - startedAt)));
+        };
+        // 画面に触れた／キーを押した／タブに戻ってきたら「操作あり」とし、戻ってきた瞬間にすぐ確認する
+        const markActive = () => { lastActivityRef.current = Date.now(); };
+        const onVisible = () => {
+          if (document.hidden) return;
+          markActive();
+          if (!pollRunning) { clearTimeout(pollHandle); pollLoop(); }
+        };
+        ['pointerdown', 'keydown', 'touchstart'].forEach(ev => window.addEventListener(ev, markActive, { passive: true }));
+        document.addEventListener('visibilitychange', onVisible);
+        pollHandle = setTimeout(pollLoop, 300);
 
         const channel = supabase.channel(`room-${selectedRoom.id}`, {
           config: { broadcast: { self: false } }
         });
 
+        channelRef.current = channel;
         channel
           .on('broadcast', { event: 'webrtc-offer' }, async ({ payload }) => {
             if (payload.targetId === currentUser.id) {
@@ -266,8 +350,21 @@
               await handleWebRTCCandidate(payload.senderId, payload.candidate);
             }
           })
-          .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages', filter: `room_id=eq.${selectedRoom.id}` }, (payload) => {
-            fetchMessages();
+          .on('broadcast', { event: 'new-message' }, ({ payload }) => {
+            if (payload && payload.room_id === selectedRoom.id) {
+              appendIncomingMessage(payload);
+              // 通知は先行通知のときだけ（確定通知で二重に出さない）
+              if ((!payload._tmpKey || String(payload.id).startsWith('tmp-r-')) && userProfile?.username && payload.content?.includes(`@${userProfile.username}`)) {
+                showNotification(`メッセージが届きました`);
+              }
+            }
+          })
+          .on('broadcast', { event: 'delete-message' }, ({ payload }) => {
+            if (payload?.id) setMessages(prev => prev.filter(m => m.id !== payload.id));
+          })
+          .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages', filter: `room_id=eq.${selectedRoom.id}` }, async (payload) => {
+            console.log('[道クサ] realtime INSERT 受信', payload.new?.id);
+            await appendIncomingMessage(payload.new);
             if (userProfile?.username && payload.new.content.includes(`@${userProfile.username}`)) {
               showNotification(`メッセージが届きました`);
             }
@@ -278,9 +375,13 @@
           .on('postgres_changes', { event: '*', schema: 'public', table: 'reactions' }, () => {
             fetchReactions();
           })
-          .subscribe();
+          .subscribe((status, err) => { console.log('[道クサ] realtime:', status, err || ''); });
 
         return () => { 
+          pollStopped = true; clearTimeout(pollHandle);
+          ['pointerdown', 'keydown', 'touchstart'].forEach(ev => window.removeEventListener(ev, markActive));
+          document.removeEventListener('visibilitychange', onVisible);
+          channelRef.current = null;
           stopAudioCall();
           supabase.removeChannel(channel); 
         };
@@ -399,6 +500,54 @@
         }
       }
 
+      // 新着だけを取得（軽い・速い）。誰かの書き込み後のキャッシュ無効化と合わせて反映が速くなる
+      async function pollNewMessages() {
+        const roomId = selectedRoomRef.current?.id || selectedRoom?.id;
+        if (!roomId) return;
+        const last = lastSeenRef.current;
+        if (!last) { await fetchMessages(); return; }
+        const { data, error } = await supabase
+          .from('messages')
+          .select('*, profile:profiles(*)')
+          .eq('room_id', roomId)
+          .gt('created_at', last)
+          .order('created_at', { ascending: true })
+          .limit(50);
+        if (error || !data || !data.length || selectedRoomRef.current?.id !== roomId) return;
+        lastActivityRef.current = Date.now();
+        lastSeenRef.current = data[data.length - 1].created_at;
+        for (const row of data) {
+          await appendIncomingMessage(row);
+          if (row.user_id !== currentUser?.id && userProfile?.username && row.content?.includes(`@${userProfile.username}`)) {
+            showNotification('メッセージが届きました');
+          }
+        }
+      }
+
+      // 受信した1件を即座に画面へ追加（重複は id で除外、自分の仮表示は置き換え）
+      async function appendIncomingMessage(row) {
+        let profile = row.profile || profileCacheRef.current[row.user_id];
+        if (row.profile) profileCacheRef.current[row.user_id] = row.profile;
+        if (!profile) {
+          const { data } = await supabase.from('profiles').select('*').eq('id', row.user_id).single();
+          if (data) { profile = data; profileCacheRef.current[row.user_id] = data; }
+        }
+        const tmpKey = row._tmpKey;
+        row = { ...row }; delete row._tmpKey;
+        setMessages(prev => {
+          if (prev.some(m => m.id === row.id)) return prev;
+          // 先行通知(tmp-r-…)を、確定した本物に置き換える
+          if (tmpKey) {
+            const ri = prev.findIndex(m => m.id === 'tmp-r-' + tmpKey);
+            if (ri >= 0) { const next = prev.slice(); next[ri] = { ...row, profile }; return next; }
+          }
+          const tmpIdx = prev.findIndex(m => String(m.id).startsWith('tmp-') && m.user_id === row.user_id && m.content === row.content);
+          const full = { ...row, profile };
+          if (tmpIdx >= 0) { const next = prev.slice(); next[tmpIdx] = full; return next; }
+          return [...prev, full];
+        });
+      }
+
       function showNotification(text) {
         setNotification(text);
         setTimeout(() => { setNotification(null); }, 2000);
@@ -411,15 +560,26 @@
           .from('messages')
           .select('*, profile:profiles(*)')
           .eq('room_id', roomId)
-          .order('created_at', { ascending: true });
-
+          .order('created_at', { ascending: false })
+          .limit(200);
+        if (error) console.error('[道クサ] fetchMessages error:', error);
         // 部屋を移動した後に古い部屋の取得結果が返ってきても、画面を上書きしない
         if (error || !data || selectedRoomRef.current?.id !== roomId) return;
-
-        setMessages(data);
-        requestAnimationFrame(() => {
-          messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-        });
+        if (data) {
+          data.reverse();
+          if (data.length) lastSeenRef.current = data[data.length - 1].created_at;
+          console.log('[道クサ] fetched', data.length, 'latest:', data[data.length - 1]?.created_at);
+          data.forEach(m => { if (m.profile) profileCacheRef.current[m.user_id] = m.profile; });
+          // 送信中(仮表示)のメッセージは、取得結果に入るまで残す
+          setMessages(prev => {
+            const now = Date.now();
+            const pending = prev.filter(m => String(m.id).startsWith('tmp-') && m.room_id === roomId
+              && now - new Date(m.created_at).getTime() < 20000
+              && !data.some(d => d.user_id === m.user_id && d.content === m.content
+                   && Math.abs(new Date(d.created_at) - new Date(m.created_at)) < 60000));
+            return pending.length ? [...data, ...pending] : data;
+          });
+        }
       }
 
       async function fetchReactions() {
@@ -440,8 +600,10 @@
         const existing = (reactions[messageId] || []).find(r => r.user_id === currentUser.id && r.symbol === symbol);
 
         if (existing) {
+          setReactions(prev => ({ ...prev, [messageId]: (prev[messageId] || []).filter(r => r.id !== existing.id) }));
           await supabase.from('reactions').delete().eq('id', existing.id);
         } else {
+          setReactions(prev => ({ ...prev, [messageId]: [...(prev[messageId] || []), { id: 'tmp-' + Date.now(), message_id: messageId, user_id: currentUser.id, symbol }] }));
           await supabase.from('reactions').insert({
             message_id: messageId,
             user_id: currentUser.id,
@@ -511,16 +673,47 @@
 
         if (customContent === null) setInputText('');
         
-        const { error } = await supabase.from('messages').insert({
+        const tmpId = 'tmp-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+        setMessages(prev => [...prev, {
+          id: tmpId, room_id: selectedRoom.id, user_id: currentUser.id,
+          content: contentToSend, created_at: new Date().toISOString(), profile: userProfile
+        }]);
+        setIsStampPickerOpen(false);
+
+        // ① 保存を待たずに相手の画面へ先行通知（ここが一番速い）
+        lastActivityRef.current = Date.now();
+        try {
+          channelRef.current?.send({ type: 'broadcast', event: 'new-message', payload: {
+            id: 'tmp-r-' + tmpId, room_id: selectedRoom.id, user_id: currentUser.id,
+            content: contentToSend, created_at: new Date().toISOString(), profile: userProfile, _tmpKey: tmpId
+          } });
+        } catch (e) { console.warn('[道クサ] 先行通知失敗', e); }
+
+        const { data: inserted, error } = await supabase.from('messages').insert({
           room_id: selectedRoom.id,
           user_id: currentUser.id,
           content: contentToSend
-        });
+        }).select().single();
 
-        if (!error) {
-          setIsStampPickerOpen(false);
-          fetchMessages();
+        if (error || !inserted) {
+          setMessages(prev => prev.filter(m => m.id !== tmpId));
+          try { channelRef.current?.send({ type: 'broadcast', event: 'delete-message', payload: { id: 'tmp-r-' + tmpId } }); } catch (e) {}
+          alert('送信できませんでした。もう一度お試しください。');
+          return;
         }
+        // ② 保存できたら、確定した内容を通知
+        try {
+          channelRef.current?.send({ type: 'broadcast', event: 'new-message', payload: { ...inserted, profile: userProfile, _tmpKey: tmpId } });
+        } catch (e) { console.warn('[道クサ] broadcast失敗', e); }
+        // 仮表示を本物に置き換え（リアルタイムで先に届いていたら重複を除く）
+        setMessages(prev => {
+          const withoutTmp = prev.filter(m => m.id !== tmpId);
+          if (withoutTmp.some(m => m.id === inserted.id)) return withoutTmp;
+          const idx = prev.findIndex(m => m.id === tmpId);
+          const full = { ...inserted, profile: userProfile };
+          const next = prev.slice(); if (idx >= 0) next[idx] = full; else next.push(full);
+          return next;
+        });
       }
 
       function handleSendStamp(stamp) {
@@ -548,7 +741,10 @@
           alert('削除できませんでした。この投稿は自分のものではないか、削除権限がありません。');
           return;
         }
-        await fetchMessages();
+        setMessages(prev => prev.filter(m => m.id !== messageId));
+        try {
+          channelRef.current?.send({ type: 'broadcast', event: 'delete-message', payload: { id: messageId } });
+        } catch (e) { console.warn('[道クサ] broadcast失敗', e); }
       }
 
       async function handleBlockUser(targetUserId) {
@@ -815,7 +1011,7 @@
                                 onMouseDown={() => handleTouchStart(msg, username)} onMouseUp={handleTouchEnd}
                                 className="p-1 inline-block cursor-pointer select-none"
                               >
-                                <img src={msg.content.replace('[STAMP_IMG:', '').replace(']', '')} alt="スタンプ" className="w-24 h-24 object-contain rounded-xl" />
+                                <img src={resolveStampUrl(msg.content.replace('[STAMP_IMG:', '').replace(/\]$/, ''))} alt="スタンプ" className="w-24 h-24 object-contain rounded-xl" />
                               </div>
                             ) : (
                               <div 
@@ -1096,7 +1292,7 @@
                     onClick={() => handleSendStamp(stamp)}
                     className="p-1 border border-borderSoft rounded-lg hover:bg-bgMain transition flex flex-col items-center justify-center bg-white"
                   >
-                    <img src={stamp.url} alt={stamp.name} className="w-12 h-12 object-contain" />
+                    <img src={resolveStampUrl(stamp.url)} alt={stamp.name} className="w-12 h-12 object-contain" />
                     <span className="text-[9px] text-textSub mt-1">{stamp.name}</span>
                   </button>
                 ))}
